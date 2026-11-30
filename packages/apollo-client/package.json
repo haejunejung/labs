@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./query-error-reset-boundary": "./src/QueryErrorResetBoundary/index.ts"
+    "./query-error-reset-boundary": "./src/QueryErrorResetBoundary/index.ts",
+    "./refetchable-fragment": "./src/RefetchableFragment/index.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
