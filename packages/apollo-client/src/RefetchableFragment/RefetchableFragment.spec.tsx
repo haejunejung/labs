@@ -52,11 +52,12 @@ const BOOK_QUERY: TypedDocumentNode<{ book: BookCard | null }, BookQueryVariable
   ${BOOK_CARD}
 `;
 
-const BOOK_LABEL: TypedDocumentNode<{ label: string }, { locale: string }> = gql`
-  fragment BookLabel on Book {
-    label(locale: $locale)
-  }
-`;
+const BOOK_LABEL: TypedDocumentNode<{ __typename?: "Book"; label: string }, { locale: string }> =
+  gql`
+    fragment BookLabel on Book {
+      label(locale: $locale)
+    }
+  `;
 
 const LABEL_QUERY: TypedDocumentNode<
   { book: { id: string; label: string } | null },
@@ -79,15 +80,18 @@ const book = {
 };
 const bookCard = { id: "1", title: null, available: false };
 const options = {
-  from: "Book:1",
+  refId: "Book:1",
   fragment: BOOK_CARD,
   query: BOOK_QUERY,
-  variables: { id: "1" },
+  queryOptions: { variables: { id: "1" } },
 };
 
 const clients: ApolloClient<object>[] = [];
 
-function createFixture(lookup = ({ id }: BookQueryVariables): unknown => ({ ...book, id })) {
+function createFixture(
+  lookup = ({ id }: BookQueryVariables): unknown => ({ ...book, id }),
+  queryDeduplication = false,
+) {
   const cache = new InMemoryCache();
   const operations: { name: string; variables: object }[] = [];
   const counter = new ApolloLink((operation, forward) => {
@@ -96,8 +100,7 @@ function createFixture(lookup = ({ id }: BookQueryVariables): unknown => ({ ...b
   });
   const client = new ApolloClient({
     cache,
-    // Count each attempted dispatch, even if Apollo would normally deduplicate it.
-    queryDeduplication: false,
+    queryDeduplication,
     link: counter.concat(
       new SchemaLink({ schema, rootValue: { shelf: () => [book], book: lookup }, validate: true }),
     ),
@@ -128,6 +131,26 @@ function deferred() {
 }
 
 describe("Apollo cache-first root path", () => {
+  it("lets Apollo deduplicate reordered variables and reuse the resulting cache entry", async () => {
+    const response = deferred();
+    const { client, operations } = createFixture(() => response.promise, true);
+    const variables = { id: "1", locale: "en" };
+    const reordered = { locale: "en", id: "1" };
+    const first = client.query({ query: LABEL_QUERY, variables });
+    const second = client.query({ query: LABEL_QUERY, variables: reordered });
+    expect(operations).toHaveLength(1);
+
+    response.resolve(book);
+    await Promise.all([first, second]);
+
+    await expect(client.query({ query: LABEL_QUERY, variables: reordered })).resolves.toMatchObject(
+      {
+        data: { book: { label: "en" } },
+      },
+    );
+    expect(operations).toHaveLength(1);
+  });
+
   it("dispatches once even though the parent completely normalized the fragment", async () => {
     const { client, cache, wrapper, bookCalls, operations } = createFixture();
     await client.query({ query: SHELF_QUERY });
@@ -135,12 +158,19 @@ describe("Apollo cache-first root path", () => {
     expect(cache.readFragment({ id: "Book:1", fragment: BOOK_CARD })).toMatchObject(bookCard);
     expect(cache.extract().ROOT_QUERY?.['book({"id":"1"})']).toBeUndefined();
     expect(
-      cache.diff({ query: BOOK_QUERY, variables: options.variables, optimistic: false }).complete,
+      cache.diff({
+        query: BOOK_QUERY,
+        variables: options.queryOptions.variables,
+        optimistic: false,
+      }).complete,
     ).toBe(false);
 
-    const { result } = renderHook(() => useQuery(BOOK_QUERY, { variables: options.variables }), {
-      wrapper,
-    });
+    const { result } = renderHook(
+      () => useQuery(BOOK_QUERY, { variables: options.queryOptions.variables }),
+      {
+        wrapper,
+      },
+    );
     await waitFor(() => expect(result.current.data?.book).toMatchObject(bookCard));
     expect(bookCalls()).toEqual([{ id: "1" }]);
     expect(cache.extract().ROOT_QUERY?.['book({"id":"1"})']).toEqual({ __ref: "Book:1" });
@@ -151,47 +181,56 @@ describe("Apollo cache-first root path", () => {
     await client.query({ query: SHELF_QUERY });
     cache.writeQuery({
       query: BOOK_QUERY,
-      variables: options.variables,
+      variables: options.queryOptions.variables,
       data: { book: { ...bookCard, __typename: "Book" } },
     });
     expect(cache.extract().ROOT_QUERY?.['book({"id":"1"})']).toEqual({ __ref: "Book:1" });
     expect(
-      cache.diff({ query: BOOK_QUERY, variables: options.variables, optimistic: false }).complete,
+      cache.diff({
+        query: BOOK_QUERY,
+        variables: options.queryOptions.variables,
+        optimistic: false,
+      }).complete,
     ).toBe(true);
     expect(
       cache.diff({ query: BOOK_QUERY, variables: { id: "2" }, optimistic: false }).complete,
     ).toBe(false);
 
-    const { result } = renderHook(() => useQuery(BOOK_QUERY, { variables: options.variables }), {
-      wrapper,
-    });
+    const { result } = renderHook(
+      () => useQuery(BOOK_QUERY, { variables: options.queryOptions.variables }),
+      {
+        wrapper,
+      },
+    );
     expect(result.current.data?.book).toMatchObject(bookCard);
     expect(bookCalls()).toEqual([]);
   });
 });
 
-describe("fragment-first hooks", () => {
-  it("uses a parent-filled fragment in both hooks without dispatching, including null and false", async () => {
-    const { client, wrapper, bookCalls } = createFixture();
+describe("useRefetchableFragment", () => {
+  it("skips the query and subscribes to a complete parent-filled fragment", async () => {
+    const { client, cache, wrapper, bookCalls } = createFixture();
     await client.query({ query: SHELF_QUERY });
-    const { result } = renderHook(
-      () => ({
-        automatic: useRefetchableFragment(options),
-        lazy: useLazyRefetchableFragment(options),
-      }),
-      { wrapper },
-    );
-
-    for (const state of [result.current.automatic, result.current.lazy]) {
-      expect(state).toMatchObject({ complete: true, data: bookCard, loading: false });
-    }
-    await act(async () => {
-      await expect(result.current.lazy.execute()).resolves.toMatchObject(bookCard);
+    const { result } = renderHook(() => useRefetchableFragment(options), { wrapper });
+    expect(result.current).toMatchObject({
+      complete: true,
+      data: bookCard,
+      loading: false,
+      called: false,
     });
+
+    act(() => {
+      cache.writeFragment({
+        id: "Book:1",
+        fragment: BOOK_CARD,
+        data: { ...bookCard, __typename: "Book", title: "Updated" },
+      });
+    });
+    await waitFor(() => expect(result.current.data?.title).toBe("Updated"));
     expect(bookCalls()).toEqual([]);
   });
 
-  it("automatically dispatches once for a missing field even under Strict Mode", async () => {
+  it("queries once for a missing field under Strict Mode and exposes the completed fragment", async () => {
     const response = deferred();
     const { cache, wrapper, bookCalls } = createFixture(() => response.promise);
     cache.writeFragment({
@@ -204,223 +243,195 @@ describe("fragment-first hooks", () => {
       `,
       data: { __typename: "Book", id: "1", title: null },
     });
-
     const { result } = renderHook(() => useRefetchableFragment(options), { wrapper });
     expect(result.current).toMatchObject({ complete: false, data: undefined, loading: true });
     expect(bookCalls()).toEqual([{ id: "1" }]);
+
     await act(async () => response.resolve(book));
     await waitFor(() =>
-      expect(result.current).toMatchObject({ complete: true, data: bookCard, loading: false }),
-    );
-    expect(bookCalls()).toEqual([{ id: "1" }]);
-  });
-
-  it("keeps a missing lazy fragment idle until execute and reuses the completed fragment", async () => {
-    const response = deferred();
-    const { wrapper, bookCalls } = createFixture(() => response.promise);
-    const { result } = renderHook(() => useLazyRefetchableFragment(options), { wrapper });
-    expect(result.current).toMatchObject({ complete: false, data: undefined, loading: false });
-    expect(bookCalls()).toEqual([]);
-
-    let execution!: ReturnType<typeof result.current.execute>;
-    act(() => {
-      execution = result.current.execute();
-    });
-    expect(result.current.loading).toBe(true);
-    expect(bookCalls()).toEqual([{ id: "1" }]);
-    await act(async () => {
-      response.resolve(book);
-      await expect(execution).resolves.toMatchObject(bookCard);
-    });
-    await waitFor(() =>
-      expect(result.current).toMatchObject({ complete: true, data: bookCard, loading: false }),
-    );
-    await act(async () => {
-      await expect(result.current.execute()).resolves.toMatchObject(bookCard);
-    });
-    expect(bookCalls()).toEqual([{ id: "1" }]);
-  });
-
-  it("honors a cached null query result until an explicit network refetch", async () => {
-    let found = false;
-    const { client, wrapper, bookCalls } = createFixture(() => (found ? book : null));
-    await client.query({ query: BOOK_QUERY, variables: options.variables });
-    const { result } = renderHook(() => useLazyRefetchableFragment(options), { wrapper });
-
-    await act(async () => {
-      await expect(result.current.execute()).resolves.toBeUndefined();
-    });
-    expect(result.current).toMatchObject({ complete: false, loading: false, error: undefined });
-    expect(bookCalls()).toEqual([{ id: "1" }]);
-
-    found = true;
-    await act(async () => {
-      await expect(result.current.refetch()).resolves.toMatchObject(bookCard);
-    });
-    await waitFor(() => expect(result.current.complete).toBe(true));
-    expect(bookCalls()).toEqual([{ id: "1" }, { id: "1" }]);
-  });
-
-  it("observes external fragment writes in both hooks before lazy execution", async () => {
-    const { client, cache, wrapper, bookCalls } = createFixture();
-    await client.query({ query: SHELF_QUERY });
-    const { result } = renderHook(
-      () => ({
-        automatic: useRefetchableFragment(options),
-        lazy: useLazyRefetchableFragment(options),
+      expect(result.current).toMatchObject({
+        complete: true,
+        data: bookCard,
+        loading: false,
       }),
-      { wrapper },
     );
-    act(() => {
-      cache.writeFragment({
-        id: "Book:1",
-        fragment: BOOK_CARD,
-        data: { ...bookCard, __typename: "Book", title: "Updated" },
-      });
-    });
-
-    await waitFor(() => {
-      expect(result.current.automatic.data?.title).toBe("Updated");
-      expect(result.current.lazy.data?.title).toBe("Updated");
-    });
-    expect(bookCalls()).toEqual([]);
-  });
-
-  it.each([
-    ["automatic", useRefetchableFragment],
-    ["lazy", useLazyRefetchableFragment],
-  ])(
-    "%s refetch dispatches even when both the fragment and query are cached",
-    async (_, useHook) => {
-      let title: string | null = null;
-      const { client, wrapper, bookCalls } = createFixture(() => ({ ...book, title }));
-      await client.query({ query: BOOK_QUERY, variables: options.variables });
-      const { result } = renderHook(() => useHook(options), { wrapper });
-
-      title = "From server";
-      await act(async () => {
-        await expect(result.current.refetch()).resolves.toMatchObject({ title });
-      });
-      await waitFor(() => expect(result.current.data?.title).toBe(title));
-      expect(bookCalls()).toEqual([{ id: "1" }, { id: "1" }]);
-    },
-  );
-
-  it("exposes automatic GraphQL errors without a retry loop and retries explicitly", async () => {
-    let fail = true;
-    const { wrapper, bookCalls } = createFixture(() => {
-      if (fail) throw new Error("Temporarily unavailable");
-      return book;
-    });
-    const { result, rerender } = renderHook(
-      () => useRefetchableFragment({ ...options, variables: { id: "1" } }),
-      { wrapper },
-    );
-    await waitFor(() =>
-      expect(result.current.error).toMatchObject({ message: "Temporarily unavailable" }),
-    );
-    expect(result.current).toMatchObject({ loading: false, complete: false });
-    rerender();
     expect(bookCalls()).toEqual([{ id: "1" }]);
-
-    fail = false;
-    await act(async () => {
-      await expect(result.current.refetch()).resolves.toMatchObject(bookCard);
-    });
-    await waitFor(() => expect(result.current.complete).toBe(true));
-    expect(result.current.error).toBeUndefined();
-    expect(bookCalls()).toEqual([{ id: "1" }, { id: "1" }]);
   });
 
-  it("rejects lazy execute and refetch errors and clears them on a successful retry", async () => {
-    let fail = true;
-    const { wrapper, bookCalls } = createFixture(() => {
-      if (fail) throw new Error("Temporarily unavailable");
-      return book;
-    });
-    const { result } = renderHook(() => useLazyRefetchableFragment(options), { wrapper });
-    await act(async () => {
-      await expect(result.current.execute()).rejects.toThrow("Temporarily unavailable");
-    });
-    expect(result.current.error).toMatchObject({ message: "Temporarily unavailable" });
-    await act(async () => {
-      await expect(result.current.refetch()).rejects.toThrow("Temporarily unavailable");
-    });
-    expect(result.current.loading).toBe(false);
-    fail = false;
-    await act(async () => {
-      await expect(result.current.execute()).resolves.toMatchObject(bookCard);
-    });
-    await waitFor(() => expect(result.current.complete).toBe(true));
-    expect(result.current.error).toBeUndefined();
-    expect(bookCalls()).toEqual([{ id: "1" }, { id: "1" }, { id: "1" }]);
-  });
-
-  it("keeps another identity incomplete if the response returns a different entity or null", async () => {
-    const { wrapper, bookCalls } = createFixture(({ id }) => (id === "2" ? book : null));
+  it("honors explicit skip until the caller enables the fallback", async () => {
+    const { wrapper, bookCalls } = createFixture();
     const { result, rerender } = renderHook(
-      ({ id }) => useLazyRefetchableFragment({ ...options, from: `Book:${id}`, variables: { id } }),
-      { wrapper, initialProps: { id: "2" } },
+      ({ skip }) =>
+        useRefetchableFragment({
+          ...options,
+          queryOptions: { ...options.queryOptions, skip },
+        }),
+      { wrapper, initialProps: { skip: true } },
     );
-    await act(async () => {
-      await expect(result.current.execute()).resolves.toBeUndefined();
-    });
     expect(result.current).toMatchObject({
       complete: false,
       data: undefined,
       loading: false,
-      error: undefined,
+      called: false,
     });
+    expect(bookCalls()).toEqual([]);
 
-    rerender({ id: "3" });
+    rerender({ skip: false });
+    await waitFor(() => expect(result.current.data).toMatchObject(bookCard));
+    expect(bookCalls()).toEqual([{ id: "1" }]);
+  });
+
+  it("returns the native refetch result and updates the fragment even while skipped", async () => {
+    const { client, wrapper, bookCalls } = createFixture(() => ({ ...book, title: "From server" }));
+    await client.query({ query: SHELF_QUERY });
+    const { result } = renderHook(() => useRefetchableFragment(options), { wrapper });
+    expect(result.current.called).toBe(false);
+
     await act(async () => {
-      await expect(result.current.execute()).resolves.toBeUndefined();
+      await expect(result.current.refetch()).resolves.toMatchObject({
+        data: { book: { title: "From server" } },
+      });
     });
-    expect(result.current.complete).toBe(false);
-    expect(bookCalls()).toEqual([{ id: "2" }, { id: "3" }]);
+    await waitFor(() => expect(result.current.data?.title).toBe("From server"));
+    expect(bookCalls()).toEqual([{ id: "1" }]);
   });
 
-  it("does not reuse another fragment argument or query variable scope", async () => {
-    const { wrapper, operations } = createFixture();
-    const { result, rerender } = renderHook(
-      ({ locale }) =>
-        useRefetchableFragment({
-          from: "Book:1",
-          fragment: BOOK_LABEL,
-          fragmentVariables: { locale },
-          query: LABEL_QUERY,
-          variables: { id: "1", locale },
-        }),
-      { wrapper, initialProps: { locale: "en" } },
-    );
-    await waitFor(() => expect(result.current.data?.label).toBe("en"));
+  it("reports query errors while active and retries with Apollo refetch", async () => {
+    let fail = true;
+    const { wrapper, bookCalls } = createFixture(() => {
+      if (fail) throw new Error("Temporarily unavailable");
+      return book;
+    });
+    const { result } = renderHook(() => useRefetchableFragment(options), { wrapper });
+    await waitFor(() => expect(result.current.error?.message).toBe("Temporarily unavailable"));
+    expect(result.current).toMatchObject({ loading: false, complete: false });
+    expect(bookCalls()).toEqual([{ id: "1" }]);
 
-    rerender({ locale: "ko" });
-    expect(result.current.data).toBeUndefined();
-    await waitFor(() => expect(result.current.data?.label).toBe("ko"));
-    rerender({ locale: "en" });
-    expect(result.current.data?.label).toBe("en");
-    expect(operations.map(({ variables }) => variables)).toEqual([
-      { id: "1", locale: "en" },
-      { id: "1", locale: "ko" },
-    ]);
+    fail = false;
+    await act(async () => {
+      await result.current.refetch();
+    });
+    await waitFor(() => expect(result.current.complete).toBe(true));
+    expect(bookCalls()).toEqual([{ id: "1" }, { id: "1" }]);
   });
 
-  it("keeps a late response from settling a newer identity's request state", async () => {
-    const first = deferred();
-    const second = deferred();
-    const { wrapper, bookCalls } = createFixture(({ id }) =>
-      id === "1" ? first.promise : second.promise,
+  it("keeps fragment completeness separate from a finished query with no entity", async () => {
+    const { wrapper, bookCalls } = createFixture(() => null);
+    const { result } = renderHook(() => useRefetchableFragment(options), { wrapper });
+    await waitFor(() =>
+      expect(result.current).toMatchObject({
+        complete: false,
+        data: undefined,
+        loading: false,
+      }),
     );
-    const { result, rerender } = renderHook(
-      ({ id }) => useRefetchableFragment({ ...options, from: `Book:${id}`, variables: { id } }),
-      { wrapper, initialProps: { id: "1" } },
-    );
-    rerender({ id: "2" });
-    await act(async () => first.resolve(book));
-    expect(result.current).toMatchObject({ complete: false, data: undefined, loading: true });
-    await act(async () => second.resolve({ ...book, id: "2" }));
-    await waitFor(() => expect(result.current.data?.id).toBe("2"));
+    expect(result.current.error).toBeUndefined();
+    expect(bookCalls()).toEqual([{ id: "1" }]);
+  });
+});
+
+describe("useLazyRefetchableFragment", () => {
+  it("reads complete parent-filled data, including null and false, without querying", async () => {
+    const { client, wrapper, bookCalls } = createFixture();
+    await client.query({ query: SHELF_QUERY });
+    const { result } = renderHook(useLazyRefetchableFragment, { wrapper });
+    await expect(result.current(options)).resolves.toMatchObject(bookCard);
+    await expect(
+      result.current({
+        ...options,
+        queryOptions: { ...options.queryOptions, fetchPolicy: "network-only" },
+      }),
+    ).resolves.toMatchObject(bookCard);
+    expect(bookCalls()).toEqual([]);
+  });
+
+  it("queries only on invocation and rereads the cache by each call's identity", async () => {
+    const { wrapper, bookCalls, cache } = createFixture();
+    const { result } = renderHook(useLazyRefetchableFragment, { wrapper });
+    expect(bookCalls()).toEqual([]);
+
+    const forBook = (id: string) => ({
+      ...options,
+      refId: `Book:${id}`,
+      queryOptions: { variables: { id } },
+    });
+    await expect(result.current(forBook("1"))).resolves.toMatchObject({ id: "1" });
+    await expect(result.current(forBook("2"))).resolves.toMatchObject({ id: "2" });
+    cache.writeFragment({
+      id: "Book:1",
+      fragment: BOOK_CARD,
+      data: { ...bookCard, __typename: "Book", title: "Updated" },
+    });
+    await expect(result.current(forBook("1"))).resolves.toMatchObject({ title: "Updated" });
     expect(bookCalls()).toEqual([{ id: "1" }, { id: "2" }]);
+  });
+
+  it("distinguishes fragment variables and reads the named fragment in the optimistic cache", async () => {
+    const { cache, wrapper, operations } = createFixture();
+    const { result } = renderHook(useLazyRefetchableFragment, { wrapper });
+    const labelFragments: typeof BOOK_LABEL = gql`
+      ${BOOK_LABEL}
+      fragment BookTitle on Book {
+        title
+      }
+    `;
+    cache.recordOptimisticTransaction((layer) => {
+      layer.writeFragment({
+        id: "Book:1",
+        fragment: BOOK_LABEL,
+        variables: { locale: "en" },
+        data: { __typename: "Book", label: "Optimistic" },
+      });
+    }, "test-label");
+    const readLabel = (locale: string) =>
+      result.current({
+        refId: "Book:1",
+        fragment: labelFragments,
+        fragmentName: "BookLabel",
+        fragmentVariables: { locale },
+        query: LABEL_QUERY,
+        queryOptions: { variables: { id: "1", locale } },
+      });
+
+    await expect(readLabel("en")).resolves.toMatchObject({ label: "Optimistic" });
+    expect(operations).toHaveLength(0);
+    await expect(readLabel("ko")).resolves.toMatchObject({ label: "ko" });
+    expect(operations).toEqual([{ name: "Label", variables: { id: "1", locale: "ko" } }]);
+  });
+
+  it("returns undefined when the fallback cannot populate the requested fragment", async () => {
+    const { wrapper, bookCalls } = createFixture(() => book);
+    const { result } = renderHook(useLazyRefetchableFragment, { wrapper });
+    await expect(result.current({ ...options, refId: "Book:2" })).resolves.toBeUndefined();
+    expect(bookCalls()).toEqual([{ id: "1" }]);
+  });
+
+  it("rejects a failed fallback and can retry on the next call", async () => {
+    let fail = true;
+    const { wrapper, bookCalls } = createFixture(() => {
+      if (fail) throw new Error("Temporarily unavailable");
+      return book;
+    });
+    const { result } = renderHook(useLazyRefetchableFragment, { wrapper });
+    await expect(result.current(options)).rejects.toThrow("Temporarily unavailable");
+    fail = false;
+    await expect(result.current(options)).resolves.toMatchObject(bookCard);
+    expect(bookCalls()).toEqual([{ id: "1" }, { id: "1" }]);
+  });
+
+  it("applies the fetch policy only after a fragment miss", async () => {
+    const { client, wrapper, bookCalls } = createFixture(() => null);
+    await client.query({ query: BOOK_QUERY, variables: options.queryOptions.variables });
+    const { result } = renderHook(useLazyRefetchableFragment, { wrapper });
+    await expect(result.current(options)).resolves.toBeUndefined();
+    expect(bookCalls()).toEqual([{ id: "1" }]);
+
+    await expect(
+      result.current({
+        ...options,
+        queryOptions: { ...options.queryOptions, fetchPolicy: "network-only" },
+      }),
+    ).resolves.toBeUndefined();
+    expect(bookCalls()).toEqual([{ id: "1" }, { id: "1" }]);
   });
 });

@@ -1,6 +1,5 @@
-export { useLazyRefetchableFragment, useRefetchableFragment } from "./useRefetchableFragment";
-export type {
-  LazyRefetchableFragmentResult,
-  RefetchableFragmentOptions,
-  RefetchableFragmentResult,
-} from "./useRefetchableFragment";
+export {
+  useLazyRefetchableFragment,
+  type LazyRefetchableFragmentOptions,
+} from "./useLazyRefetchableFragment";
+export { useRefetchableFragment, type RefetchableFragmentOptions } from "./useRefetchableFragment";
